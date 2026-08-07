@@ -51,6 +51,13 @@ chrono.workspace = true
 rayon.workspace = true
 test-log.workspace = true
 
+# Footprint per additional sharer -- see plans/raphtory-borrowed.md. One process
+# of the probe; harness/raphtory-share.py forks N of them and does the measuring.
+[[bin]]
+name = "attach_footprint"
+path = "bin/attach_footprint.rs"
+required-features = ["twizzler"]
+
 [features]
 test-utils = ["dep:proptest", "dep:chrono", "panic-on-drop"]
 panic-on-drop = ["drop-logging/panic-on-drop"]

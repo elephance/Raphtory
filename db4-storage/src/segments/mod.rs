@@ -16,7 +16,6 @@ use raphtory_core::{
 };
 use rayon::prelude::*;
 use std::{
-    borrow::Cow,
     fmt::{Debug, Formatter},
     iter,
     sync::Arc,
@@ -88,10 +87,8 @@ impl PageIndexEntry {
     }
 }
 
-/// `Cow` for the same reason as `AdjSet::Small`: an attached page points this
-/// at bytes it does not own. Every constructor here produces `Owned`.
 #[derive(Default)]
-struct PageIndex(Cow<'static, [PageIndexEntry]>);
+struct PageIndex(Vec<PageIndexEntry>);
 
 impl PageIndex {
     fn get(&self, pos: LocalPOS) -> Option<usize> {
@@ -100,39 +97,17 @@ impl PageIndex {
 
     fn set(&mut self, pos: LocalPOS, index: PageIndexEntry) {
         let pos_index = pos.as_index();
-        let entries = self.0.to_mut();
-        if pos_index >= entries.len() {
-            entries.resize(pos_index + 1, PageIndexEntry::default());
+        if pos_index >= self.0.len() {
+            self.0.resize(pos_index + 1, PageIndexEntry::default());
         }
-        entries[pos_index] = index;
-    }
-
-    /// Borrow a page index from storage this process does not own.
-    ///
-    /// # Safety
-    ///
-    /// `raw` must stay valid and immutable for as long as the returned index is
-    /// reachable. The `'static` in the signature is a claim about that storage,
-    /// not something the compiler checked — see `MemNodeSegment`'s keepalive.
-    unsafe fn from_mapped(raw: &'static [PageIndexT]) -> Self {
-        // SAFETY: `PageIndexEntry` is `repr(transparent)` over `PageIndexT`
-        // (asserted above), so the two slices have identical layout.
-        let entries: &'static [PageIndexEntry] =
-            unsafe { std::slice::from_raw_parts(raw.as_ptr().cast(), raw.len()) };
-        Self(Cow::Borrowed(entries))
+        self.0[pos_index] = index;
     }
 
     /// The raw index array, for a writer flattening this page into an image.
+    #[cfg_attr(not(feature = "twizzler"), allow(dead_code))]
     fn as_raw(&self) -> &[PageIndexT] {
         // SAFETY: as above, `repr(transparent)`.
         unsafe { std::slice::from_raw_parts(self.0.as_ptr().cast(), self.0.len()) }
-    }
-
-    fn borrowed_bytes(&self) -> usize {
-        match &self.0 {
-            Cow::Borrowed(entries) => size_of_val(*entries),
-            Cow::Owned(_) => 0,
-        }
     }
 
     fn iter(&self) -> impl ExactSizeIterator<Item = Option<usize>> {
@@ -207,32 +182,6 @@ impl<T: Send + Sync> SparseVec<T> {
     }
 }
 
-impl<T> SparseVec<T> {
-    /// Assemble from a borrowed index and a materialised spine.
-    ///
-    /// The spine cannot borrow: its elements hold the leaves, so a stored entry
-    /// would hold pointers, and a pointer is only meaningful at the address the
-    /// writer had. That is the B1/B2 split in `plans/raphtory-borrowed.md` — the
-    /// leaves borrow on plain Linux, the spine needs an object model. What is
-    /// left here is O(positions) construction instead of O(edges) inserts.
-    ///
-    /// # Safety
-    ///
-    /// As [`PageIndex::from_mapped`]. `data` must be ordered so that entry `i`
-    /// is the row `index` maps to.
-    unsafe fn from_mapped(raw_index: &'static [PageIndexT], data: Vec<(LocalPOS, T)>) -> Self {
-        // The last element of a page index is always a filled position:
-        // `set` resizes to `pos + 1` and then writes it.
-        let max_local_pos = (!raw_index.is_empty()).then(|| LocalPOS::from(raw_index.len() - 1));
-        Self {
-            // SAFETY: forwarded to the caller's contract.
-            index: unsafe { PageIndex::from_mapped(raw_index) },
-            data,
-            max_local_pos,
-        }
-    }
-}
-
 impl<T: HasRow> SparseVec<T> {
     fn get_or_new(&mut self, pos: LocalPOS) -> MaybeNew<&mut T> {
         match self.index.get(pos) {
@@ -282,45 +231,10 @@ impl<T: HasRow> SegmentContainer<T> {
         }
     }
 
-    /// Assemble a container whose page index borrows from mapped storage.
-    ///
-    /// Carries no properties: the image format is adjacency-only, because
-    /// property ids are assigned per load and in parallel, so a format storing
-    /// raw ids would be wrong regardless of substrate.
-    ///
-    /// # Safety
-    ///
-    /// As [`SparseVec::from_mapped`].
-    pub(crate) unsafe fn from_mapped(
-        segment_id: usize,
-        max_page_len: u32,
-        meta: Arc<Meta>,
-        raw_index: &'static [PageIndexT],
-        data: Vec<(LocalPOS, T)>,
-        out_count: usize,
-        inb_count: usize,
-    ) -> Self {
-        Self {
-            segment_id,
-            // SAFETY: forwarded to the caller's contract.
-            data: unsafe { SparseVec::from_mapped(raw_index, data) },
-            max_page_len,
-            properties: Default::default(),
-            meta,
-            out_count,
-            inb_count,
-        }
-    }
-
     /// The page index as a flat array, for a writer flattening this page.
+    #[cfg_attr(not(feature = "twizzler"), allow(dead_code))]
     pub(crate) fn page_index_raw(&self) -> &[PageIndexT] {
         self.data.index.as_raw()
-    }
-
-    /// Bytes of page-index storage borrowed rather than owned. Adjacency is
-    /// counted by the entry type, which this container is generic over.
-    pub(crate) fn index_borrowed_bytes(&self) -> usize {
-        self.data.index.borrowed_bytes()
     }
 
     /// Replaces this container with an empty instance, returning the

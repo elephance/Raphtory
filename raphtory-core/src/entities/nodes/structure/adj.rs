@@ -102,26 +102,6 @@ impl Adj {
         }
     }
 
-    /// Build an adjacency over arrays it does not own. See
-    /// [`AdjSet::borrowed`].
-    pub fn borrowed(
-        out: (&'static [VID], &'static [EID]),
-        into: (&'static [VID], &'static [EID]),
-    ) -> Self {
-        Adj::List {
-            out: AdjSet::borrowed(out.0, out.1),
-            into: AdjSet::borrowed(into.0, into.1),
-        }
-    }
-
-    /// Bytes of adjacency storage borrowed rather than owned.
-    pub fn borrowed_bytes(&self) -> usize {
-        match self {
-            Adj::Solo => 0,
-            Adj::List { out, into } => out.borrowed_bytes() + into.borrowed_bytes(),
-        }
-    }
-
     pub fn degree(&self, dir: Direction) -> usize {
         match self {
             Adj::Solo => 0,

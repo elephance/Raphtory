@@ -125,7 +125,7 @@ impl<'a> WithTimeCells<'a> for MemNodeRef<'a> {
     }
 
     fn num_layers(&self) -> usize {
-        self.ns.as_ref().len()
+        self.ns.num_layers()
     }
 }
 
@@ -133,7 +133,7 @@ impl<'a> WithTProps<'a> for MemNodeRef<'a> {
     type TProp = TPropCell<'a>;
 
     fn num_layers(&self) -> usize {
-        self.ns.as_ref().len()
+        self.ns.num_layers()
     }
 
     fn into_t_props(
@@ -252,7 +252,7 @@ impl<'a> NodeRefOps<'a> for MemNodeRef<'a> {
     }
 
     fn internal_num_layers(&self) -> usize {
-        self.ns.as_ref().len()
+        self.ns.num_layers()
     }
 
     fn has_layer_inner(self, layer_id: LayerId) -> bool {

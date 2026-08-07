@@ -6,7 +6,10 @@ use crate::{
     persist::{config::ConfigOps, strategy::PersistenceStrategy},
     segments::{
         HasRow, Keepalive, SegmentContainer,
-        node::entry::{MemNodeEntry, MemNodeRef},
+        node::{
+            entry::{MemNodeEntry, MemNodeRef},
+            mapped::{MappedLayer, MappedNodePage},
+        },
     },
     wal::LSN,
 };
@@ -43,10 +46,16 @@ pub struct MemNodeSegment {
     global_mem_tracker: Arc<AtomicUsize>,
     est_size: usize,
     lsn: LSN,
-    /// **Must stay the last field.** `layers` may borrow from this, and fields
-    /// drop in declaration order, so anything declared after it here would
-    /// release the storage while the borrows are still live. `None` for every
-    /// segment built by inserting.
+    /// The borrowed form of this page, when it has one.
+    ///
+    /// `Some` means every question about adjacency is answered from storage
+    /// rather than from `layers`, which is empty. A write materialises this back
+    /// into `layers` and clears it — see [`materialise`](Self::materialise).
+    mapped: Option<MappedNodePage>,
+    /// **Must stay the last field.** `mapped` and `layers` may borrow from this,
+    /// and fields drop in declaration order, so anything declared after it here
+    /// would release the storage while the borrows are still live. `None` for
+    /// every segment built by inserting.
     keepalive: Option<Keepalive>,
 }
 
@@ -64,29 +73,6 @@ pub struct AdjEntry {
 }
 
 impl AdjEntry {
-    /// An entry whose adjacency borrows from mapped storage.
-    ///
-    /// # Safety
-    ///
-    /// The arrays must stay valid and immutable for as long as the entry is
-    /// reachable — see [`Keepalive`].
-    pub(crate) unsafe fn from_mapped(
-        row: usize,
-        out: (&'static [VID], &'static [EID]),
-        into: (&'static [VID], &'static [EID]),
-    ) -> Self {
-        Self {
-            row,
-            adj: Adj::borrowed(out, into),
-        }
-    }
-
-    /// This entry's adjacency. Exposed so the borrowed form is auditable from
-    /// outside the module — see `AdjSet::borrowed_arrays`.
-    pub fn adj(&self) -> &Adj {
-        &self.adj
-    }
-
     pub fn degree(&self, d: Direction) -> usize {
         self.adj.degree(d)
     }
@@ -151,7 +137,7 @@ impl MemNodeSegment {
         // in this tree at `d72ceb0d`; if a rebase adds one, it has to decide
         // what owns the mapping before this can return.
         assert!(
-            self.keepalive.is_none(),
+            self.keepalive.is_none() && self.mapped.is_none(),
             "swap_out_layers would hand out layers borrowed from this segment's mapping"
         );
         self.layers
@@ -169,6 +155,9 @@ impl MemNodeSegment {
     }
 
     pub fn get_or_create_layer(&mut self, layer_id: LayerId) -> &mut SegmentContainer<AdjEntry> {
+        // The one write path into a layer, so the one place a borrowed page has
+        // to give up being borrowed.
+        self.materialise();
         let layer_id = layer_id.0;
         if layer_id >= self.layers.len() {
             let max_page_len = self.layers[0].max_page_len();
@@ -192,7 +181,43 @@ impl MemNodeSegment {
     /// `layers` is private, so a segment type outside this module cannot
     /// implement `NodeSegmentOps::num_layers` without it.
     pub fn num_layers(&self) -> usize {
-        self.layers.len()
+        match &self.mapped {
+            Some(mapped) => mapped.layers.len(),
+            None => self.layers.len(),
+        }
+    }
+
+    /// Rows in a layer. `get_layer` cannot answer this for a borrowed page:
+    /// there is no `SegmentContainer` to hand back.
+    pub fn layer_len(&self, layer_id: LayerId) -> u32 {
+        match self.mapped_layer(layer_id) {
+            Some(layer) => layer.len(),
+            None => self.get_layer(layer_id).map_or(0, |l| l.len()),
+        }
+    }
+
+    /// Filled positions in a layer, whichever representation is live.
+    ///
+    /// `get_layer(..).filled_positions()` answers *zero* for a borrowed page --
+    /// there is no container -- and a caller enumerating that way silently
+    /// traverses an empty graph rather than failing.
+    pub fn filled_positions(&self, layer_id: LayerId) -> Either<
+        impl Iterator<Item = LocalPOS> + '_,
+        impl Iterator<Item = LocalPOS> + '_,
+    > {
+        match self.mapped_layer(layer_id) {
+            Some(layer) => Either::Left(layer.filled_positions()),
+            None => Either::Right(
+                self.get_layer(layer_id)
+                    .into_iter()
+                    .flat_map(|c| c.filled_positions()),
+            ),
+        }
+    }
+
+    /// The borrowed page, for a writer flattening it back into an image.
+    pub(crate) fn mapped_page(&self) -> Option<&MappedNodePage> {
+        self.mapped.as_ref()
     }
 
     pub fn get_layer(&self, layer_id: LayerId) -> Option<&SegmentContainer<AdjEntry>> {
@@ -200,7 +225,21 @@ impl MemNodeSegment {
     }
 
     pub fn degree(&self, n: LocalPOS, layer_id: LayerId, dir: Direction) -> usize {
+        if let Some(layer) = self.mapped_layer(layer_id) {
+            return layer.degree(n, dir);
+        }
         self.get_adj(n, layer_id).map_or(0, |adj| adj.degree(dir))
+    }
+
+    /// The borrowed form of a layer, when this page has one.
+    ///
+    /// Every adjacency question goes through here first. A mapped page cannot
+    /// answer with `&Adj` — its entries hold offsets, so there is no `Adj` to
+    /// lend — which is why these five methods answer questions rather than
+    /// handing out structure.
+    #[inline(always)]
+    fn mapped_layer(&self, layer_id: LayerId) -> Option<&MappedLayer> {
+        self.mapped.as_ref()?.layer(layer_id.0)
     }
 
     pub fn lsn(&self) -> LSN {
@@ -228,6 +267,8 @@ impl MemNodeSegment {
             global_mem_tracker: self.global_mem_tracker.clone(),
             layers,
             lsn: self.lsn,
+            // The borrowed page goes with the data, and so must the mapping.
+            mapped: self.mapped.take(),
             // The borrowing layers go with the data, so the mapping must too.
             // `self` keeps freshly-built empty containers and borrows nothing.
             keepalive: self.keepalive.take(),
@@ -248,6 +289,9 @@ impl MemNodeSegment {
     }
 
     pub fn has_node(&self, n: LocalPOS, layer_id: LayerId) -> bool {
+        if let Some(layer) = self.mapped_layer(layer_id) {
+            return layer.has_item(n);
+        }
         let layer_id = layer_id.0;
         self.layers
             .get(layer_id)
@@ -255,11 +299,17 @@ impl MemNodeSegment {
     }
 
     pub fn get_out_edge(&self, n: LocalPOS, dst: VID, layer_id: LayerId) -> Option<EID> {
+        if let Some(layer) = self.mapped_layer(layer_id) {
+            return layer.find_edge(n, dst, Direction::OUT);
+        }
         self.get_adj(n, layer_id)
             .and_then(|adj| adj.get_edge(dst, Direction::OUT))
     }
 
     pub fn get_inb_edge(&self, n: LocalPOS, src: VID, layer_id: LayerId) -> Option<EID> {
+        if let Some(layer) = self.mapped_layer(layer_id) {
+            return layer.find_edge(n, src, Direction::IN);
+        }
         self.get_adj(n, layer_id)
             .and_then(|adj| adj.get_edge(src, Direction::IN))
     }
@@ -269,9 +319,14 @@ impl MemNodeSegment {
         n: LocalPOS,
         layer_id: LayerId,
     ) -> impl Iterator<Item = (VID, EID)> + '_ {
-        self.get_adj(n, layer_id)
-            .into_iter()
-            .flat_map(|adj| adj.out_iter())
+        match self.mapped_layer(layer_id) {
+            Some(layer) => Either::Left(layer.edges(n, Direction::OUT)),
+            None => Either::Right(
+                self.get_adj(n, layer_id)
+                    .into_iter()
+                    .flat_map(|adj| adj.out_iter()),
+            ),
+        }
     }
 
     pub fn inb_edges(
@@ -279,9 +334,14 @@ impl MemNodeSegment {
         n: LocalPOS,
         layer_id: LayerId,
     ) -> impl Iterator<Item = (VID, EID)> + '_ {
-        self.get_adj(n, layer_id)
-            .into_iter()
-            .flat_map(|adj| adj.inb_iter())
+        match self.mapped_layer(layer_id) {
+            Some(layer) => Either::Left(layer.edges(n, Direction::IN)),
+            None => Either::Right(
+                self.get_adj(n, layer_id)
+                    .into_iter()
+                    .flat_map(|adj| adj.inb_iter()),
+            ),
+        }
     }
 
     pub fn new(
@@ -297,58 +357,107 @@ impl MemNodeSegment {
             global_mem_tracker,
             est_size: 0,
             lsn: 0,
+            mapped: None,
             keepalive: None,
         }
     }
 
-    /// Assemble a segment whose leaves borrow from mapped storage.
+    /// Assemble a segment that borrows a whole page — spine included.
     ///
-    /// `est_size` is the layers' own estimate and nothing more. The per-edge
-    /// term in the memory estimate is added by `add_outbound_edge`'s return
-    /// value, so a segment that never replays inserts never accrues it — which
-    /// is what makes the saving visible in `estimated_size` rather than merely
-    /// true. See [`borrowed_bytes`](Self::borrowed_bytes).
+    /// `est_size` is zero: nothing here is resident. The per-edge term in the
+    /// memory estimate is added by `add_outbound_edge`'s return value, so a
+    /// segment that never replays inserts never accrues it, which is what makes
+    /// the saving visible in `estimated_size` rather than merely true.
     ///
     /// # Safety
     ///
-    /// Every array the layers borrow must be owned by `keepalive` and must stay
+    /// Every array the page borrows must be owned by `keepalive` and must stay
     /// valid and immutable for as long as this segment is reachable.
+    #[cfg_attr(not(feature = "twizzler"), allow(dead_code))]
     pub(crate) unsafe fn from_mapped(
         segment_id: usize,
         max_page_len: u32,
-        layers: Vec<SegmentContainer<AdjEntry>>,
+        meta: Arc<Meta>,
+        mapped: MappedNodePage,
         global_mem_tracker: Arc<AtomicUsize>,
         keepalive: Keepalive,
     ) -> Self {
-        let est_size = layers.iter().map(|layer| layer.est_size()).sum();
-        global_mem_tracker.fetch_add(est_size, Ordering::Relaxed);
         Self {
             segment_id,
             max_page_len,
-            layers,
+            // Empty, and kept only so a write has somewhere to materialise into
+            // and so `node_meta()` still has a `layers[0]` to answer from.
+            layers: vec![SegmentContainer::new(segment_id, max_page_len, meta)],
             global_mem_tracker,
-            est_size,
+            est_size: 0,
             lsn: 0,
+            mapped: Some(mapped),
             keepalive: Some(keepalive),
         }
     }
 
-    /// Bytes of leaf storage this segment borrows rather than owns.
+    /// Bytes of storage this segment borrows rather than owns.
     ///
     /// Zero for a segment built by inserting. The N× → 1× claim is about
     /// exactly these bytes: they are resident once per *object*, not once per
     /// process holding a segment.
     pub fn borrowed_bytes(&self) -> usize {
-        self.layers
-            .iter()
-            .map(|layer| {
-                layer.index_borrowed_bytes()
-                    + layer
-                        .row_entries()
-                        .map(|(_, entry, _)| entry.adj.borrowed_bytes())
-                        .sum::<usize>()
-            })
-            .sum()
+        self.mapped.as_ref().map_or(0, MappedNodePage::borrowed_bytes)
+    }
+
+    /// Whether this page is answering from borrowed storage.
+    pub fn is_mapped(&self) -> bool {
+        self.mapped.is_some()
+    }
+
+    /// Give up the borrowed form and rebuild owned containers from it.
+    ///
+    /// Whole-page, not per-node. `Cow` un-borrows one node at a time, which is
+    /// right when each node owns its arrays; here the spine itself is storage,
+    /// and a per-node escape hatch would mean keeping a fat spine permanently to
+    /// serve a write that the sharing story says is rare — one writer seals a
+    /// page, N readers attach it.
+    ///
+    /// The keepalive is deliberately *not* dropped: releasing the mapping the
+    /// instant the last borrow goes would be correct and is not worth the risk
+    /// of being subtly wrong about "the last". It costs one `Arc`.
+    fn materialise(&mut self) {
+        let Some(mapped) = self.mapped.take() else {
+            return;
+        };
+        let meta = self.layers[0].meta().clone();
+        let (segment_id, max_page_len) = (self.segment_id, self.max_page_len);
+        self.layers = Vec::with_capacity(mapped.layers.len());
+        let mut grew = 0usize;
+
+        for (layer_id, layer) in mapped.layers.iter().enumerate() {
+            self.layers.push(SegmentContainer::new(
+                segment_id,
+                max_page_len,
+                meta.clone(),
+            ));
+            for pos in layer.filled_positions() {
+                for (dst, eid) in layer.edges(pos, Direction::OUT) {
+                    let (_, added) =
+                        self.add_outbound_edge(None::<i64>, pos, dst, ELID::new(eid, LayerId(layer_id)));
+                    grew += added;
+                }
+                for (src, eid) in layer.edges(pos, Direction::IN) {
+                    let (_, added) =
+                        self.add_inbound_edge(None::<i64>, pos, src, ELID::new(eid, LayerId(layer_id)));
+                    grew += added;
+                }
+            }
+        }
+
+        // The per-edge term in the estimate comes from these return values, and
+        // is normally applied by `NodeWriter`. Materialising bypasses the writer,
+        // so a page that gave up its borrow would otherwise stay accounted as if
+        // it were still free -- the saving would look permanent when it is not.
+        // Both counters move together, because `Drop` subtracts `est_size` from
+        // the tracker.
+        self.est_size += grew;
+        self.global_mem_tracker.fetch_add(grew, Ordering::Relaxed);
     }
 
     pub fn add_outbound_edge<T: AsTime>(
