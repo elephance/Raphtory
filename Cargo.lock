@@ -2249,6 +2249,7 @@ dependencies = [
  "thiserror 2.0.18",
  "tinyvec",
  "tracing",
+ "twizzler-raphtory",
 ]
 
 [[package]]
@@ -6462,6 +6463,7 @@ dependencies = [
  "criterion",
  "csv",
  "fake",
+ "parquet",
  "rand 0.9.4",
  "rand_distr",
  "raphtory",
@@ -6661,6 +6663,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "tracing",
+ "tracing-subscriber",
  "zip",
 ]
 
@@ -8474,6 +8477,18 @@ dependencies = [
  "sha1 0.10.6",
  "thiserror 2.0.18",
  "utf-8",
+]
+
+[[package]]
+name = "twizzler-object"
+version = "0.1.0"
+
+[[package]]
+name = "twizzler-raphtory"
+version = "0.1.0"
+dependencies = [
+ "tracing",
+ "twizzler-object",
 ]
 
 [[package]]

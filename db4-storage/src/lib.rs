@@ -8,24 +8,25 @@ use crate::{
         GraphStore, ReadLockedGraphStore, edge_store::ReadLockedEdgeStorage,
         node_store::ReadLockedNodeStorage,
     },
-    persist::strategy::{NoOpStrategy, PersistenceStrategy},
+    persist::strategy::PersistenceStrategy,
     resolver::mapping_resolver::MappingResolver,
     segments::{
-        edge::{
-            entry::{MemEdgeEntry, MemEdgeRef},
-            segment::EdgeSegmentView,
-        },
+        edge::entry::{MemEdgeEntry, MemEdgeRef},
         graph_prop::entry::{MemGraphPropEntry, MemGraphPropRef},
-        node::{
-            entry::{MemNodeEntry, MemNodeRef},
-            segment::NodeSegmentView,
-        },
+        node::entry::{MemNodeEntry, MemNodeRef},
     },
 };
 use parking_lot::RwLock;
 use raphtory_api::core::entities::{EID, VID};
-use segments::{
-    edge::segment::MemEdgeSegment, graph_prop::GraphPropSegmentView, node::segment::MemNodeSegment,
+use segments::{edge::segment::MemEdgeSegment, node::segment::MemNodeSegment};
+
+// Re-exported rather than plainly imported: with `feature = "twizzler"` the
+// `NS` alias below names a different type, so a plain `use NodeSegmentView`
+// would be unused in that configuration. The crate and its tests still refer to
+// all three by short path, and these were already public by their full paths.
+pub use segments::{
+    edge::segment::EdgeSegmentView, graph_prop::GraphPropSegmentView,
+    node::segment::NodeSegmentView,
 };
 use std::{
     path::{Path, PathBuf},
@@ -47,8 +48,28 @@ pub mod transaction;
 pub mod utils;
 pub mod wal;
 
-pub type Extension = NoOpStrategy;
+/// The persistence strategy this build uses.
+///
+/// Compile-time here only because it must be: this alias fixes associated types
+/// that ~25 files across four crates depend on, and `PersistenceStrategy`'s
+/// associated types are bidirectionally pinned, so an enum-of-strategies would
+/// force an enum of every segment and entry type with it. The *arm* -- objects
+/// or stock in-memory behaviour -- is still chosen at runtime inside
+/// `TwizzlerStrategy`, from `RAPHTORY_STORAGE_BACKEND`. One binary, two arms.
+#[cfg(not(feature = "twizzler"))]
+pub type Extension = persist::strategy::NoOpStrategy;
+#[cfg(feature = "twizzler")]
+pub type Extension = persist::twizzler::TwizzlerStrategy;
+// These must stay *type constructors* over `P`, not `<P as PersistenceStrategy>::NS`
+// projections. `db4-graph` carries bounds of the form
+// `EXT: PersistenceStrategy<NS = NS<EXT>>`, which a projection turns into
+// `EXT: PersistenceStrategy<NS = <EXT as PersistenceStrategy>::NS>` -- self-
+// referential, and rustc rejects it with an E0275 overflow. So a strategy that
+// brings its own segment type swaps the alias body instead, keeping the shape.
+#[cfg(not(feature = "twizzler"))]
 pub type NS<P> = NodeSegmentView<P>;
+#[cfg(feature = "twizzler")]
+pub type NS<P> = persist::twizzler::TwzNodeSegment<P>;
 pub type ES<P> = EdgeSegmentView<P>;
 pub type GS<P> = GraphPropSegmentView<P>;
 pub type Layer<P> = GraphStore<NS<P>, ES<P>, GS<P>, P>;

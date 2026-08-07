@@ -39,6 +39,11 @@ lock_api.workspace = true
 once_cell.workspace = true
 drop-logging.workspace = true
 
+# Path dependency during development, per the project layout. This points OUT of
+# the fork and into the parent repo, so the fork does not build standalone while
+# it is wired this way -- see plans/raphtory-patches.md.
+twizzler-raphtory = { path = "../../../crates/twizzler-raphtory", optional = true }
+
 [dev-dependencies]
 proptest.workspace = true
 tempfile.workspace = true
@@ -49,4 +54,8 @@ test-log.workspace = true
 [features]
 test-utils = ["dep:proptest", "dep:chrono", "panic-on-drop"]
 panic-on-drop = ["drop-logging/panic-on-drop"]
+# Compiles the Twizzler strategy in and makes it the `Extension`. It does NOT
+# select the object arm -- that is `RAPHTORY_STORAGE_BACKEND` at runtime, so one
+# binary serves both arms (CLAUDE.md rule 6).
+twizzler = ["dep:twizzler-raphtory"]
 

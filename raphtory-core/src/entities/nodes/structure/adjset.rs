@@ -1,7 +1,7 @@
 //! A data structure for efficiently storing and querying the temporal adjacency set of a node in a temporal graph.
 use raphtory_api::iter::BoxedLIter;
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeMap, hash::Hash};
+use std::{borrow::Cow, collections::BTreeMap, hash::Hash};
 
 const SMALL_SET: usize = 1024;
 
@@ -11,14 +11,27 @@ const SMALL_SET: usize = 1024;
  * and if it does what is the edge metadata
  *
  *  */
+/// `Small`'s arrays are `Cow` so that an attached page can point them at bytes
+/// it does not own. Every constructor here produces `Owned`; the borrowed form
+/// arrives with the mapped storage that will build it. `Cow<'static, [K]>` and
+/// `Vec<K>` are both 24 bytes, so this costs nothing per node — measured, not
+/// assumed, and the reason the change is affordable at all given adjacency is
+/// per-node.
+///
+/// `'static` is a claim about the *storage*, not about anything reachable at
+/// compile time: borrowed storage will outlive the set only because whatever
+/// holds the mapping alive is dropped after it.
 #[derive(Debug, Default, Serialize, Deserialize, PartialEq)]
-pub enum AdjSet<K: Ord + Copy + Hash + Send + Sync, V: Into<usize> + Copy + Send + Sync> {
+pub enum AdjSet<
+    K: Ord + Copy + Hash + Send + Sync + 'static,
+    V: Into<usize> + Copy + Send + Sync + 'static,
+> {
     #[default]
     Empty,
     One(K, V),
     Small {
-        vs: Vec<K>,    // the neighbours
-        edges: Vec<V>, // edge metadata
+        vs: Cow<'static, [K]>,    // the neighbours
+        edges: Cow<'static, [V]>, // edge metadata
     },
     Large {
         vs: BTreeMap<K, V>, // this is equiv to vs and edges
@@ -26,7 +39,11 @@ pub enum AdjSet<K: Ord + Copy + Hash + Send + Sync, V: Into<usize> + Copy + Send
     // TODO: if we use BTreeSet<(K, Option<V>)> we could implement intersections and support edge label queries such as a && b
 }
 
-impl<K: Ord + Copy + Hash + Send + Sync, V: Into<usize> + Copy + Send + Sync> AdjSet<K, V> {
+impl<
+    K: Ord + Copy + Hash + Send + Sync + 'static,
+    V: Into<usize> + Copy + Send + Sync + 'static,
+> AdjSet<K, V>
+{
     pub fn len(&self) -> usize {
         match self {
             AdjSet::Empty => 0,
@@ -48,6 +65,58 @@ impl<K: Ord + Copy + Hash + Send + Sync, V: Into<usize> + Copy + Send + Sync> Ad
         Self::One(v, e)
     }
 
+    /// Build a set over arrays this set does not own.
+    ///
+    /// The frozen form of an adjacency set is a sorted array with binary-search
+    /// lookup, which is exactly what `Small` already is — so an attached page
+    /// needs no new lookup code, only a different backing store. It builds
+    /// `Small` at *any* degree: `Large`'s `BTreeMap` exists for insert speed
+    /// above [`SMALL_SET`] and a read-only page never inserts. `push` promotes
+    /// such a set on first write, which is why its size check is `<` and not
+    /// `==`.
+    ///
+    /// `vs` must be sorted and the two arrays must be the same length, or
+    /// lookups return wrong answers rather than failing. Checked in debug
+    /// builds; in release this is the caller's contract, and the caller is a
+    /// format decoder validating its own image.
+    pub fn borrowed(vs: &'static [K], edges: &'static [V]) -> Self {
+        debug_assert_eq!(vs.len(), edges.len(), "adjacency arrays must be parallel");
+        debug_assert!(vs.windows(2).all(|w| w[0] < w[1]), "vs must be sorted");
+        match vs.len() {
+            0 => Self::Empty,
+            _ => Self::Small {
+                vs: Cow::Borrowed(vs),
+                edges: Cow::Borrowed(edges),
+            },
+        }
+    }
+
+    /// The arrays, if this set borrows them rather than owning them.
+    ///
+    /// The no-copy claim is the entire point of the borrowed form, so it has to
+    /// be checkable from outside: a set that silently fell back to `Owned` is
+    /// indistinguishable from one that borrowed on every functional test, and
+    /// would show up only as a missing number.
+    pub fn borrowed_arrays(&self) -> Option<(&[K], &[V])> {
+        match self {
+            AdjSet::Small {
+                vs: Cow::Borrowed(vs),
+                edges: Cow::Borrowed(edges),
+            } => Some((vs, edges)),
+            _ => None,
+        }
+    }
+
+    /// Bytes of array storage this set borrows rather than owns.
+    ///
+    /// Zero for every set built by `push`. The footprint claim this project
+    /// exists to make is invisible unless borrowed bytes are *not* counted as
+    /// resident, so this is the quantity that has to be reportable.
+    pub fn borrowed_bytes(&self) -> usize {
+        self.borrowed_arrays()
+            .map_or(0, |(vs, edges)| size_of_val(vs) + size_of_val(edges))
+    }
+
     /// Push a new node and edge into the adjacency set.
     ///
     /// If the node already exists, it will not be added again.
@@ -61,14 +130,14 @@ impl<K: Ord + Copy + Hash + Send + Sync, V: Into<usize> + Copy + Send + Sync> Ad
             AdjSet::One(vv, ee) => {
                 if *vv < v {
                     *self = Self::Small {
-                        vs: vec![*vv, v],
-                        edges: vec![*ee, e],
+                        vs: Cow::Owned(vec![*vv, v]),
+                        edges: Cow::Owned(vec![*ee, e]),
                     };
                     true
                 } else if *vv > v {
                     *self = Self::Small {
-                        vs: vec![v, *vv],
-                        edges: vec![e, *ee],
+                        vs: Cow::Owned(vec![v, *vv]),
+                        edges: Cow::Owned(vec![e, *ee]),
                     };
                     true
                 } else {
@@ -79,9 +148,14 @@ impl<K: Ord + Copy + Hash + Send + Sync, V: Into<usize> + Copy + Send + Sync> Ad
             AdjSet::Small { vs, edges } => match vs.binary_search(&v) {
                 Ok(_) => false,
                 Err(i) => {
+                    // `<`, not `==`: an attached page builds `Small` at any
+                    // degree, so a set arriving here may already be longer than
+                    // `SMALL_SET` and must promote rather than trip an
+                    // assertion. `to_mut` un-borrows exactly this set and
+                    // leaves every other node borrowed.
                     if vs.len() < SMALL_SET {
-                        vs.insert(i, v);
-                        edges.insert(i, e);
+                        vs.to_mut().insert(i, v);
+                        edges.to_mut().insert(i, e);
                     } else {
                         let mut map =
                             BTreeMap::from_iter(vs.iter().copied().zip(edges.iter().copied()));

@@ -22,10 +22,17 @@ fake = { workspace = true }
 csv = { workspace = true }
 chrono = { workspace = true }
 tokio = { workspace = true }
+# For the decode_split bin: measuring the Parquet substrate cost on its own.
+parquet = { workspace = true }
 
 [[bin]]
 name = "vectorise"
 path = "bin/vectorise.rs"
+
+# G0 refutation check -- see plans/raphtory.md § 8.
+[[bin]]
+name = "decode_split"
+path = "bin/decode_split.rs"
 
 [[bench]]
 name = "tgraph_benchmarks"

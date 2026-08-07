@@ -5,7 +5,7 @@ use crate::{
     loop_lock_write,
     persist::{config::ConfigOps, strategy::PersistenceStrategy},
     segments::{
-        HasRow, SegmentContainer,
+        HasRow, Keepalive, SegmentContainer,
         node::entry::{MemNodeEntry, MemNodeRef},
     },
     wal::LSN,
@@ -43,6 +43,11 @@ pub struct MemNodeSegment {
     global_mem_tracker: Arc<AtomicUsize>,
     est_size: usize,
     lsn: LSN,
+    /// **Must stay the last field.** `layers` may borrow from this, and fields
+    /// drop in declaration order, so anything declared after it here would
+    /// release the storage while the borrows are still live. `None` for every
+    /// segment built by inserting.
+    keepalive: Option<Keepalive>,
 }
 
 impl Drop for MemNodeSegment {
@@ -59,6 +64,29 @@ pub struct AdjEntry {
 }
 
 impl AdjEntry {
+    /// An entry whose adjacency borrows from mapped storage.
+    ///
+    /// # Safety
+    ///
+    /// The arrays must stay valid and immutable for as long as the entry is
+    /// reachable — see [`Keepalive`].
+    pub(crate) unsafe fn from_mapped(
+        row: usize,
+        out: (&'static [VID], &'static [EID]),
+        into: (&'static [VID], &'static [EID]),
+    ) -> Self {
+        Self {
+            row,
+            adj: Adj::borrowed(out, into),
+        }
+    }
+
+    /// This entry's adjacency. Exposed so the borrowed form is auditable from
+    /// outside the module — see `AdjSet::borrowed_arrays`.
+    pub fn adj(&self) -> &Adj {
+        &self.adj
+    }
+
     pub fn degree(&self, d: Direction) -> usize {
         self.adj.degree(d)
     }
@@ -117,6 +145,15 @@ impl MemNodeSegment {
     }
 
     pub fn swap_out_layers(&mut self) -> Vec<SegmentContainer<AdjEntry>> {
+        // A borrowed layer is only valid while this segment's keepalive is
+        // alive, and handing the container out loses that tie — the compiler
+        // cannot see it, because the borrow claims `'static`. No caller exists
+        // in this tree at `d72ceb0d`; if a rebase adds one, it has to decide
+        // what owns the mapping before this can return.
+        assert!(
+            self.keepalive.is_none(),
+            "swap_out_layers would hand out layers borrowed from this segment's mapping"
+        );
         self.layers
             .iter_mut()
             .map(|head_guard| {
@@ -148,6 +185,14 @@ impl MemNodeSegment {
 
     pub fn node_meta(&self) -> &Arc<Meta> {
         self.layers[0].meta()
+    }
+
+    /// Number of layers held by this segment.
+    ///
+    /// `layers` is private, so a segment type outside this module cannot
+    /// implement `NodeSegmentOps::num_layers` without it.
+    pub fn num_layers(&self) -> usize {
+        self.layers.len()
     }
 
     pub fn get_layer(&self, layer_id: LayerId) -> Option<&SegmentContainer<AdjEntry>> {
@@ -183,6 +228,9 @@ impl MemNodeSegment {
             global_mem_tracker: self.global_mem_tracker.clone(),
             layers,
             lsn: self.lsn,
+            // The borrowing layers go with the data, so the mapping must too.
+            // `self` keeps freshly-built empty containers and borrows nothing.
+            keepalive: self.keepalive.take(),
         }
     }
 
@@ -249,7 +297,58 @@ impl MemNodeSegment {
             global_mem_tracker,
             est_size: 0,
             lsn: 0,
+            keepalive: None,
         }
+    }
+
+    /// Assemble a segment whose leaves borrow from mapped storage.
+    ///
+    /// `est_size` is the layers' own estimate and nothing more. The per-edge
+    /// term in the memory estimate is added by `add_outbound_edge`'s return
+    /// value, so a segment that never replays inserts never accrues it — which
+    /// is what makes the saving visible in `estimated_size` rather than merely
+    /// true. See [`borrowed_bytes`](Self::borrowed_bytes).
+    ///
+    /// # Safety
+    ///
+    /// Every array the layers borrow must be owned by `keepalive` and must stay
+    /// valid and immutable for as long as this segment is reachable.
+    pub(crate) unsafe fn from_mapped(
+        segment_id: usize,
+        max_page_len: u32,
+        layers: Vec<SegmentContainer<AdjEntry>>,
+        global_mem_tracker: Arc<AtomicUsize>,
+        keepalive: Keepalive,
+    ) -> Self {
+        let est_size = layers.iter().map(|layer| layer.est_size()).sum();
+        global_mem_tracker.fetch_add(est_size, Ordering::Relaxed);
+        Self {
+            segment_id,
+            max_page_len,
+            layers,
+            global_mem_tracker,
+            est_size,
+            lsn: 0,
+            keepalive: Some(keepalive),
+        }
+    }
+
+    /// Bytes of leaf storage this segment borrows rather than owns.
+    ///
+    /// Zero for a segment built by inserting. The N× → 1× claim is about
+    /// exactly these bytes: they are resident once per *object*, not once per
+    /// process holding a segment.
+    pub fn borrowed_bytes(&self) -> usize {
+        self.layers
+            .iter()
+            .map(|layer| {
+                layer.index_borrowed_bytes()
+                    + layer
+                        .row_entries()
+                        .map(|(_, entry, _)| entry.adj.borrowed_bytes())
+                        .sum::<usize>()
+            })
+            .sum()
     }
 
     pub fn add_outbound_edge<T: AsTime>(

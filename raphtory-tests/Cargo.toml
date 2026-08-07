@@ -33,7 +33,13 @@ tempfile.workspace = true
 arrow.workspace = true
 parquet.workspace = true
 tracing.workspace = true
+# Test-only. Lets tests/twizzler_wiring.rs capture the bridge's tracing events
+# and assert on them, instead of trusting a log somebody read once.
+tracing-subscriber.workspace = true
 zip.workspace = true
 
 [features]
 # search = ["raphtory/search"]
+# Proves the Twizzler strategy is really wired in as `Extension` -- see
+# tests/twizzler_wiring.rs and plans/raphtory-strategy.md.
+twizzler = ["storage/twizzler"]
